@@ -141,7 +141,7 @@ Each call to the AI service is also recorded in REDCap's own AI log (`redcap_ai_
 ## Limitations
 
 - Errors from the AI service are shown to the user. Any other unexpected error is written to the server's PHP error log, and the user sees a generic message.
-- The module relies on REDCap's internal AI classes to use the project's GenAI configuration. These are not part of the documented External Module Framework, so a future REDCap release could break the module until it is updated.
+- The module relies on REDCap's internal AI classes to use the project's GenAI configuration. These are not part of the documented External Module Framework, so a future REDCap release could break the module until it is updated. REDCap 17.6 already replaced the AI client classes used by earlier versions with a new provider layer. The module supports both, but a later release could change them again.
 - The assistant is added by wrapping REDCap's own logic editor. If a future REDCap version substantially changes the logic editor, the assistant may not appear. The editor itself will continue to work normally.
 - The module picks the kind of logic from the logic box that was opened. It recognises REDCap's own logic boxes by their element IDs, so if a future REDCap version renames one, it falls back to "Other / not sure". Check the **Kind of logic** dropdown before submitting. This in particular will affect custom logic editors added by External Modules.
 - In the Online Designer, the assistant doesn't yet know which field's branching logic is being edited. Mention the field in your request if it matters.

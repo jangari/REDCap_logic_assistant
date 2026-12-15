@@ -10,6 +10,13 @@ namespace Intersect\LogicAssistant;
  * NOTE: REDCap's AI classes are NOT part of the documented External Module framework API, so they
  * may change between REDCap versions. Every touch-point with them lives in this file, guarded by
  * class_exists/method_exists checks, so that a change in core only needs fixing in one place.
+ *
+ * Two generations of core's AI code are supported:
+ *  - REDCap 17.6 and later: the provider layer in Vanderbilt\REDCap\Classes\AI (ProviderConfig, ProviderFactory),
+ *    which REDCap's own Integrity Assistant also calls directly.
+ *  - Earlier versions: the separate OpenAI\OpenAi and GeminiAI\GeminiAi client classes, which 17.6 removed.
+ * Core's higher-level TextGenerationService is deliberately not used: it passes replies through filter_tags(),
+ * which would mangle logic such as "[a] < 5 and [b] > 2".
  */
 class AIClient
 {
@@ -17,6 +24,11 @@ class AIClient
 	const SERVICE_GEMINI = 2;
 	const MAX_OUTPUT_TOKENS = 4096;
 	const AI_LOG_CALL_TYPE = 'LogicAssistant'; // the "type" recorded in core's redcap_ai_log
+
+	// REDCap 17.6+ provider layer
+	const PROVIDER_CONFIG_CLASS = '\Vanderbilt\REDCap\Classes\AI\ProviderConfig';
+	const PROVIDER_FACTORY_CLASS = '\Vanderbilt\REDCap\Classes\AI\ProviderFactory';
+	const GENERATION_OPTIONS_CLASS = '\Vanderbilt\REDCap\Classes\AI\GenerationOptions';
 
 	/**
 	 * Whether a GenAI service is configured and enabled for the current project.
@@ -57,16 +69,23 @@ class AIClient
 			throw new UserFacingException('GenAI is not configured or enabled for this project.');
 		}
 		$attr = \AI::getServiceAttributes();
-		switch ($attr['service_enabled'] ?? null) {
-			case self::SERVICE_OPENAI:
-				$reply = $this->completeOpenAI($attr['service_details'], $systemPrompt, $userMessage);
-				$this->logToCore('serviceAzureOpenAI', 'AzureOpenAI', $systemPrompt, $userMessage, $reply['text']);
-				break;
-			case self::SERVICE_GEMINI:
-				$reply = $this->completeGemini($attr['service_details'], $systemPrompt, $userMessage);
-				$this->logToCore('serviceGemini', 'Gemini', $systemPrompt, $userMessage, $reply['text']);
-				break;
-			default: throw new UserFacingException('The GenAI service configured for this project is not supported by Logic Assistant.');
+		$service = $attr['service_enabled'] ?? null;
+		if ($service != self::SERVICE_OPENAI && $service != self::SERVICE_GEMINI) {
+			throw new UserFacingException('The GenAI service configured for this project is not supported by Logic Assistant.');
+		}
+
+		if (class_exists(self::PROVIDER_FACTORY_CLASS) && class_exists(self::PROVIDER_CONFIG_CLASS)) {
+			$reply = $this->completeWithProvider($attr, $systemPrompt, $userMessage);
+		} elseif ($service == self::SERVICE_OPENAI) {
+			$reply = $this->completeOpenAI($attr['service_details'], $systemPrompt, $userMessage);
+		} else {
+			$reply = $this->completeGemini($attr['service_details'], $systemPrompt, $userMessage);
+		}
+
+		if ($service == self::SERVICE_OPENAI) {
+			$this->logToCore('serviceAzureOpenAI', 'AzureOpenAI', $systemPrompt, $userMessage, $reply['text']);
+		} else {
+			$this->logToCore('serviceGemini', 'Gemini', $systemPrompt, $userMessage, $reply['text']);
 		}
 		if ($reply['tokens'] <= 0) {
 			$reply['tokens'] = (int)ceil(mb_strlen($systemPrompt . $userMessage . $reply['text']) / 4);
@@ -90,7 +109,47 @@ class AIClient
 		}
 	}
 
-	/* ---------- Azure OpenAI / OpenAI-compatible ---------- */
+	/* ---------- REDCap 17.6+: core's AI provider layer ---------- */
+
+	/**
+	 * Send the request through core's provider for the configured service (Gemini, or OpenAI Chat Completions or
+	 * Responses, including Azure). Core builds the endpoint URL, handles the max_tokens/max_completion_tokens
+	 * difference between OpenAI models, and removes the API key from error messages.
+	 *
+	 * @return array{text: string, tokens: int}
+	 */
+	private function completeWithProvider(array $attr, string $system, string $user): array
+	{
+		try {
+			$config = call_user_func([self::PROVIDER_CONFIG_CLASS, 'fromServiceAttributes'], $attr);
+			if ($config === null) {
+				throw new UserFacingException('GenAI is not configured or enabled for this project.');
+			}
+			$provider = call_user_func([self::PROVIDER_FACTORY_CLASS, 'create'], $config);
+		} catch (\InvalidArgumentException $e) {
+			// Core's messages here describe what is wrong with the configuration (e.g. a missing model), never secrets
+			throw new UserFacingException('The GenAI service configured for this project could not be used: ' . $e->getMessage());
+		}
+
+		$optionsClass = self::GENERATION_OPTIONS_CLASS;
+		$options = new $optionsClass(null, self::MAX_OUTPUT_TOKENS); // no temperature: some OpenAI models reject one
+
+		try {
+			// The provider takes a single prompt (no separate system message), so the instructions come first,
+			// as in REDCap's own AI features.
+			// Deliberately NOT passed through filter_tags(): logic such as "[a] < 5 and [b] > 2" looks like an HTML tag.
+			$text = $provider->prompt($system . "\n\n" . $user, $options);
+		} catch (\Vanderbilt\REDCap\Classes\AI\RequestException $e) {
+			$code = $e->getMetadata()['error']['code'] ?? null;
+			throw new UserFacingException('AI service error' . (is_scalar($code) ? ' ' . $code : '') . ': ' . $e->getMessage());
+		}
+		if (trim($text) === '') throw new UserFacingException('The AI service returned an empty response.');
+
+		$tokens = $provider->getLastResponseMetadata()['tokens_used_this_request'] ?? 0;
+		return ['text' => $text, 'tokens' => is_numeric($tokens) ? (int)$tokens : 0];
+	}
+
+	/* ---------- Before REDCap 17.6: Azure OpenAI / OpenAI-compatible ---------- */
 
 	/** @return array{text: string, tokens: int} */
 	private function completeOpenAI(array $details, string $system, string $user): array
@@ -125,7 +184,7 @@ class AIClient
 		return ['text' => (string)$text, 'tokens' => (int)($decoded['usage']['total_tokens'] ?? 0)];
 	}
 
-	/* ---------- Google Gemini ---------- */
+	/* ---------- Before REDCap 17.6: Google Gemini ---------- */
 
 	/** @return array{text: string, tokens: int} */
 	private function completeGemini(array $details, string $system, string $user): array
